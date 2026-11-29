@@ -512,6 +512,7 @@ class OmpRpcEnvironment:
         started = time.time()
         final_rc = None
         self._bash_since_clear += 1
+        skip_hygiene = False  # set on abort paths: the shell may still be busy
         # omp >= 19.3.0: keep command+output out of the omp session's model
         # context (Hermes never prompts that model; the entry is pure bloat).
         exclude = {"excludeFromContext": True} if self._bash_exclude else {}
@@ -562,11 +563,13 @@ class OmpRpcEnvironment:
                     self._send({"id": "abort", "type": "abort_bash"})
                 except Exception:
                     pass
+                skip_hygiene = True
                 return {"output": f"[Command timed out after {timeout} seconds]", "returncode": 124}
 
             if data.get("cancelled"):
                 # omp aborted the foreground command (e.g. a nested abort);
                 # present Hermes' timeout convention.
+                skip_hygiene = True
                 return {"output": f"[Command timed out after {timeout} seconds]", "returncode": 124}
 
             raw_inline = data.get("output", "")
@@ -653,7 +656,8 @@ class OmpRpcEnvironment:
                         os.unlink(p)
                     except OSError:
                         pass
-            self._maybe_clear_context()
+            if not skip_hygiene:
+                self._maybe_clear_context()
 
     def _maybe_clear_context(self) -> None:
         """Hygiene for the long-lived RPC session: omp accumulates one
@@ -665,9 +669,14 @@ class OmpRpcEnvironment:
         try:
             self._request("clear_context", 10)
             self._bash_since_clear = 0
+        except TimeoutError as e:
+            # Transient (e.g. queued behind a just-aborted long command):
+            # not a rejection — keep hygiene on, retry on a later execution.
+            logger.debug("omp clear_context timed out; will retry: %s", e)
         except Exception as e:
-            # Runtime without the command (omp < 19.3.0): ask once per
-            # generation; a respawn re-enables in case omp was upgraded.
+            # Runtime without the command (omp < 19.3.0) or a dying stream:
+            # ask once per generation; a respawn re-enables in case omp was
+            # upgraded in the meantime.
             self._clears_ok = False
             logger.debug("omp clear_context failed; hygiene disabled until "
                          "next respawn: %s", e)
