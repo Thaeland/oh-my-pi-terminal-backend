@@ -1,7 +1,7 @@
 name: oh-my-pi-terminal-backend
 label: oh-my-pi terminal backend
 kind: backend
-version: 1.0.0
+version: 1.1.0
 author: Thaeland
 homepage: https://github.com/Thaeland/oh-my-pi-terminal-backend
 description: >

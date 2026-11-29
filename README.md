@@ -53,7 +53,7 @@ omp also needs a model configured — `~/.omp/agent/models.yml`, provider
 sign-in, or run `omp` once interactively.
 
 **omp version compatibility:** tested continuously across omp 18.4.3 →
-18.22.0 (the whole 18.x line this backend has run in production). The floor
+19.3.0 (the whole 18.x/19.x line this backend has run in production). The floor
 is omp **17.0.9**, where the RPC protocol gained the negotiated lossless
 output framing (`rpc_chunk` frames, `protocolVersion` in the ready frame)
 that this backend relies on for large outputs. Older omp versions predate
@@ -99,6 +99,13 @@ Optional plugin config (in `config.yaml` under
   and transfers it as base64 chunks (first chunk inline, remainder read back
   in shell slices via `tail -c +N | head -c M`); a `--config` overlay
   disables the column cap for the session.
+- Context hygiene: bash calls carry `excludeFromContext` when the runtime
+  advertises `supportsBashExcludeFromContext` in its ready frame (omp 19.3.0+),
+  so command output no longer accumulates in omp's own model context, and the
+  plugin sends `clear_context` every 40 executions to reclaim what little
+  context is still spent. A runtime that rejects `clear_context` disables the
+  hygiene for that session; a timeout is treated as transient and retried
+  later. Older omp versions simply never receive these fields.
 - Live observation: `<hermes-home>/omp-live/output.log` (the ACTIVE profile's
   Hermes home, via `get_hermes_home()`) symlinks to the running command's
   spool (`tail -f` works), then holds the final output; `last.json` describes
