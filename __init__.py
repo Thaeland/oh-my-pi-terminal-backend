@@ -40,6 +40,10 @@ logger = logging.getLogger(__name__)
 # the size/cwd markers. Must stay a multiple of 4 for base64 alignment.
 _INLINE_B64_BYTES = 36_000
 _READY_TIMEOUT = 30.0
+# omp >= 19.3.0 keeps one bashExecution context entry per RPC call forever;
+# after this many executions the plugin sends clear_context (drops context
+# entries only — the session shell and its env vars survive).
+_CLEAR_CONTEXT_EVERY = 40
 
 # Live-observation surface: output.log symlinks to the running command's
 # spool, then holds the final output; last.json describes the last command.
@@ -210,6 +214,9 @@ class OmpRpcEnvironment:
         self._chunks: Dict[str, dict] = {}
         self._stderr_tail: list = []
         self._ready = threading.Event()
+        self._bash_exclude = False   # ready frame: supportsBashExcludeFromContext
+        self._clears_ok = True       # clear_context not yet rejected by runtime
+        self._bash_since_clear = 0   # bash executions since last clear_context
         self._process: Optional[subprocess.Popen] = None
         self._overlay_path: Optional[str] = None
         try:
@@ -231,6 +238,10 @@ class OmpRpcEnvironment:
         if self._closed:
             return  # teardown won the race; never resurrect a closed env
         self._gen += 1
+        # Fresh session generation: empty context, and give a possibly
+        # upgraded runtime another chance at clear_context.
+        self._bash_since_clear = 0
+        self._clears_ok = True
         if self._overlay_path is None:
             fd, self._overlay_path = tempfile.mkstemp(prefix="hermes-omp-cfg-", suffix=".yml")
             with os.fdopen(fd, "w") as f:
@@ -311,6 +322,7 @@ class OmpRpcEnvironment:
             if not isinstance(msg, dict):
                 continue
             if msg.get("type") == "ready":
+                self._bash_exclude = msg.get("supportsBashExcludeFromContext") is True
                 self._ready.set()
                 continue
             if msg.get("type") == "rpc_chunk":
@@ -499,6 +511,10 @@ class OmpRpcEnvironment:
                         stdin_data: Optional[str]) -> dict:
         started = time.time()
         final_rc = None
+        self._bash_since_clear += 1
+        # omp >= 19.3.0: keep command+output out of the omp session's model
+        # context (Hermes never prompts that model; the entry is pure bloat).
+        exclude = {"excludeFromContext": True} if self._bash_exclude else {}
         size_marker = f"__OMPSZ_{uuid.uuid4().hex[:12]}__"
         cwd_marker = f"__OMPCW_{uuid.uuid4().hex[:12]}__"
         fd, spool = tempfile.mkstemp(prefix="hermes-omp-out-")
@@ -540,7 +556,7 @@ class OmpRpcEnvironment:
                 # Small grace for the wrapper's post-processing (base64 +
                 # markers); the timeout itself is enforced by our abort below,
                 # not by omp (RPC bash has no timeout param).
-                data = self._request("bash", timeout + 3, command=wrapped)
+                data = self._request("bash", timeout + 3, command=wrapped, **exclude)
             except TimeoutError:
                 try:
                     self._send({"id": "abort", "type": "abort_bash"})
@@ -593,7 +609,7 @@ class OmpRpcEnvironment:
                     chunk_cmd = (f"tail -c +{block * _INLINE_B64_BYTES + 1} "
                                  f"{json.dumps(b64_file)} | head -c {_INLINE_B64_BYTES}")
                     try:
-                        cdata = self._request("bash", 60, command=chunk_cmd)
+                        cdata = self._request("bash", 60, command=chunk_cmd, **exclude)
                     except (_OmpRpcError, TimeoutError):
                         break
                     piece = (cdata.get("output") or "").strip()
@@ -637,6 +653,24 @@ class OmpRpcEnvironment:
                         os.unlink(p)
                     except OSError:
                         pass
+            self._maybe_clear_context()
+
+    def _maybe_clear_context(self) -> None:
+        """Hygiene for the long-lived RPC session: omp accumulates one
+        bashExecution context entry per call; clear_context drops them
+        without touching the session shell (exported env vars survive).
+        Never raises — hygiene must not break an execution."""
+        if not self._clears_ok or self._bash_since_clear < _CLEAR_CONTEXT_EVERY:
+            return
+        try:
+            self._request("clear_context", 10)
+            self._bash_since_clear = 0
+        except Exception as e:
+            # Runtime without the command (omp < 19.3.0): ask once per
+            # generation; a respawn re-enables in case omp was upgraded.
+            self._clears_ok = False
+            logger.debug("omp clear_context failed; hygiene disabled until "
+                         "next respawn: %s", e)
 
     def cleanup(self) -> None:
         # Set the flag BEFORE killing: a concurrent execute() must not

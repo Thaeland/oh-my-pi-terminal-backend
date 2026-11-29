@@ -108,6 +108,9 @@ def test_b64_spill_precreated_private(plugin, tmp_path):
     env._process = None
     env._lock = __import__("threading").Lock()
     env._closed = False
+    env._bash_exclude = False
+    env._clears_ok = True
+    env._bash_since_clear = 0
     captured = {}
 
     class Sentinel(Exception):

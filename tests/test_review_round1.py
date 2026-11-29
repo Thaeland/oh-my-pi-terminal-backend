@@ -43,6 +43,9 @@ def _make_env(plugin, tmp_path):
     env._chunks = {}
     env._ids = itertools.count()
     env._lock = threading.Lock()
+    env._bash_exclude = False
+    env._clears_ok = True
+    env._bash_since_clear = 0
     env._publish_live = lambda *a, **k: None
     env._finalize_live = lambda *a, **k: None
     return env
