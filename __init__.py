@@ -148,15 +148,24 @@ def _child_env() -> dict:
 _CONFIG_OVERLAY = "tools:\n  outputMaxColumns: 0\n  artifactSpillThreshold: 32768\n"
 
 def _usable_cwd(path: str) -> bool:
-    """True when *path* is a directory this process can actually enter.
+    """True when *path* is an ABSOLUTE directory this process can actually enter.
 
     Hermes hands the provider the session's raw recorded cwd, which can be
     a path the gateway user cannot access (e.g. /root) or a deleted worktree.
     Popen raises PermissionError/FileNotFoundError on such a cwd and the env
     is never created — which also means the poisoned cwd record is never
     repaired, locking every later terminal call out of the session.
+
+    Relative paths are rejected outright even when they happen to resolve from
+    the gateway process cwd: the omp shell resolves the same string against a
+    DIFFERENT cwd, so a relative value (observed fossil: ./home/jon//Projects,
+    written by an old omp build mis-resolving `cd ~/X`) passes the spawn check
+    and then fails every per-call `cd` inside the shell. Absolute is the only
+    unambiguous contract — the desktop Workspace picker and `hermes config
+    set` both produce absolute paths anyway.
     """
-    return bool(path) and os.path.isdir(path) and os.access(path, os.R_OK | os.X_OK)
+    return (bool(path) and os.path.isabs(path)
+            and os.path.isdir(path) and os.access(path, os.R_OK | os.X_OK))
 
 
 def _sh_squote(s: str) -> str:
